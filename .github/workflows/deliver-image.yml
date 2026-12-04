@@ -1,0 +1,73 @@
+# 本仓库构建完镜像后，把 :daily 送到服务器。
+# 公开仓库 ganzizi/upstream-sync 打 deliver-* 标签或手动触发时重试投递。
+name: Deliver image
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Build image"]
+    types: [completed]
+  push:
+    tags:
+      - "deliver-*"
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: deliver-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  deliver:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Pull published image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:daily"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "${{ github.repository_owner }}" --password-stdin
+          docker pull "$image"
+          {
+            echo "IMAGE=$image"
+            echo "DEPLOY_CMD=deploy codex-proxy-rs"
+            echo "QUERY_CMD=query codex-proxy-rs"
+          } >> "$GITHUB_ENV"
+
+      - name: Send image to the server
+        env:
+          SSH_KEY: ${{ secrets.CODEX_PROXY_RS_SERVER_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/cpr_deploy
+          chmod 600 ~/.ssh/cpr_deploy
+          printf '%s\n' '49.51.247.137 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGRKdLleclsagD/wO+evL75VIoyOHAjm9izpWYUNVY2o' > ~/.ssh/known_hosts
+          ssh_base=(ssh -T -i ~/.ssh/cpr_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=10 -o UserKnownHostsFile="$HOME/.ssh/known_hosts" root@49.51.247.137)
+          local_id="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+          remote_id=""
+          remote_id="$("${ssh_base[@]}" "$QUERY_CMD" | tr -d '\r')" || true
+          if [ -n "$remote_id" ] && [ "$remote_id" = "$local_id" ]; then
+            echo "server already has this image"
+            exit 0
+          fi
+          attempt=1
+          while [ "$attempt" -le 3 ]; do
+            if docker save "$IMAGE" | "${ssh_base[@]}" "$DEPLOY_CMD"; then
+              echo "delivered on attempt ${attempt}"
+              exit 0
+            fi
+            echo "deliver attempt ${attempt} failed"
+            if [ "$attempt" -eq 3 ]; then
+              break
+            fi
+            attempt=$((attempt + 1))
+            sleep $((attempt * 20))
+          done
+          echo "deliver failed after retries"
+          exit 1
