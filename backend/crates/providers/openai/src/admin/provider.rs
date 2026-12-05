@@ -296,7 +296,11 @@ impl ProviderAdmin for OpenAiAdminProvider {
         self.websocket_pool.evict_account(account_id.as_str()).await;
     }
 
-    async fn account_facts_changed(&self, account_ids: &[ProviderAccountId]) {
+    async fn account_facts_changed(
+        &self,
+        change: gateway_admin::ports::provider::AccountFactsChange<'_>,
+    ) {
+        let account_ids = change.ids;
         if account_ids.is_empty() {
             return;
         }
@@ -689,9 +693,19 @@ impl ProviderAdmin for OpenAiAdminProvider {
             return Err(provider_admin_error(ProviderAdminErrorKind::Conflict)
                 .with_public_message("凭据已更新，请刷新账号列表"));
         }
+        let guards = self
+            .credentials
+            .acquire_refresh_guards(&current.account)
+            .await
+            .map_err(map_credential_admin_error)?;
+        let current = self
+            .accounts
+            .load_credential(&account_id, current.account.revision())
+            .await
+            .map_err(map_store_error)?;
         let prepared = self
             .credentials
-            .manual_refresh(current)
+            .manual_refresh(current, guards)
             .await
             .map_err(map_credential_admin_error)?;
         prepared_rotation(prepared, command.account.provider_kind)

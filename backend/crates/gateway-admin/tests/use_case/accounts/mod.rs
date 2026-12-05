@@ -40,7 +40,7 @@ use gateway_admin::{
         provider_credentials::{
             AuthorizationCommit, AuthorizationCommitGuard, AuthorizationCredentialCommit,
             AuthorizationMutationTarget, AuthorizationStarted, CompleteAuthorization,
-            ConsumeProviderResetCredit, CredentialCommitGuard, CredentialDetails,
+            ConsumeProviderResetCredit, CredentialChange, CredentialCommitGuard, CredentialDetails,
             CredentialImportCommit, CredentialImportResult, CredentialMutationResult,
             CredentialRotationCommit, PendingAuthorizationMutation, PrepareCredentialImport,
             PrepareCredentialRefresh, PrepareCredentialRotation, PreparedAuthorizationCommit,
@@ -267,6 +267,7 @@ impl FakeProviderAdmin {
                 email: account.email.clone(),
                 plan_type: account.plan_type.clone(),
                 preserve_profile: false,
+                preserve_catalog_etag: None,
                 preserve_credential_state: false,
                 preserve_access_token_expiry: false,
                 provider_material: document(),
@@ -346,7 +347,10 @@ impl ProviderAdmin for FakeProviderAdmin {
         self.record("provider.account_unavailable");
     }
 
-    async fn account_facts_changed(&self, _: &[ProviderAccountId]) {
+    async fn account_facts_changed(
+        &self,
+        _: gateway_admin::ports::provider::AccountFactsChange<'_>,
+    ) {
         self.record("provider.account_facts_changed");
     }
 
@@ -994,6 +998,12 @@ impl AccountStore for FakeAccountStore {
         self.record_context(context);
         self.require_commit()?;
         Ok(CredentialImportResult {
+            created_ids: command
+                .prepared
+                .credentials
+                .iter()
+                .map(|c| c.account_id.clone())
+                .collect(),
             config_revision: revision(2),
             credential_ids: command
                 .prepared
@@ -1018,18 +1028,21 @@ impl AccountStore for FakeAccountStore {
             return Ok(
                 gateway_admin::model::provider_credentials::AuthorizationCommitResult {
                     result,
-                    newly_committed: false,
+                    change: None,
                 },
             );
         }
         self.record("store.commit_authorization");
         self.record_context(context);
         self.require_commit()?;
-        let (account_id, credential_revision) = match command.credential {
-            AuthorizationCredentialCommit::Create(credential) => (credential.account_id, None),
+        let (account_id, credential_revision, change) = match command.credential {
+            AuthorizationCredentialCommit::Create(credential) => {
+                (credential.account_id, None, CredentialChange::Created)
+            }
             AuthorizationCredentialCommit::Reauthorize(credential) => (
                 credential.account_id,
                 Some(revision(credential.expected_credential_revision.get() + 1)),
+                CredentialChange::Updated,
             ),
         };
         let result = CredentialMutationResult {
@@ -1044,7 +1057,7 @@ impl AccountStore for FakeAccountStore {
         Ok(
             gateway_admin::model::provider_credentials::AuthorizationCommitResult {
                 result,
-                newly_committed: true,
+                change: Some(change),
             },
         )
     }
@@ -1202,6 +1215,7 @@ impl SettingsStore for StaticSettingsStore {
             rotation_strategy: RotationStrategy::Smart,
             updated_at: Utc::now(),
             values: gateway_admin::model::settings::RuntimeSettingsValues {
+                antigravity_background_refresh: true,
                 openai_websocket_pool: Default::default(),
                 openai_request_settings: gateway_core::settings::OpenAiRequestSettings {
                     oauth_guardian_review_model: false,
@@ -2149,6 +2163,7 @@ async fn accounts_list_should_degrade_quota_failure_to_empty_window_without_drop
     let events = events();
     let openai = FakeProviderAdmin::new("openai", events.clone());
     openai.set_quota(ProviderQuota {
+        daily_used_percent: None,
         paused_windows: Vec::new(),
         upstream: None,
         credits: None,
@@ -2311,6 +2326,7 @@ async fn accounts_list_should_map_unknown_credential_to_error_not_normal() {
 async fn accounts_list_should_not_derive_rate_limited_from_provider_quota_view() {
     let provider = FakeProviderAdmin::new("openai", events());
     provider.set_quota(ProviderQuota {
+        daily_used_percent: None,
         paused_windows: Vec::new(),
         upstream: None,
         credits: None,
@@ -2364,6 +2380,7 @@ async fn accounts_list_should_not_derive_rate_limited_from_provider_quota_view()
 async fn accounts_list_should_not_derive_exhaustion_from_provider_quota_view() {
     let provider = FakeProviderAdmin::new("openai", events());
     provider.set_quota(ProviderQuota {
+        daily_used_percent: None,
         paused_windows: Vec::new(),
         upstream: None,
         credits: None,
@@ -3130,6 +3147,7 @@ async fn accounts_list_should_attach_local_usage_to_quota_windows() {
     let provider = FakeProviderAdmin::new("openai", events());
     let reset_at = Utc::now() + TimeDelta::hours(1);
     provider.set_quota(ProviderQuota {
+        daily_used_percent: None,
         paused_windows: Vec::new(),
         upstream: None,
         credits: None,
@@ -3296,6 +3314,7 @@ async fn account_windows_attach_only_the_usage_allowed_by_the_provider() {
     let provider = FakeProviderAdmin::new("openai", events());
     let reset_at = Utc::now() + TimeDelta::days(7);
     let mut quota = ProviderQuota {
+        daily_used_percent: None,
         paused_windows: Vec::new(),
         upstream: None,
         credits: None,
@@ -3619,6 +3638,7 @@ pub(super) fn document() -> ProviderDocument {
 
 fn empty_quota() -> ProviderQuota {
     ProviderQuota {
+        daily_used_percent: None,
         paused_windows: Vec::new(),
         upstream: None,
         credits: None,
@@ -3747,6 +3767,7 @@ fn plugin_rotation_facts(account: &AccountRecord) -> PreparedCredentialRotationF
         email: account.email.clone(),
         plan_type: account.plan_type.clone(),
         preserve_profile: true,
+        preserve_catalog_etag: None,
         preserve_credential_state: false,
         preserve_access_token_expiry: false,
         provider_material: document(),

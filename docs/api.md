@@ -276,7 +276,9 @@ CPR 在 AGY 的原生与转换入口透传未被过滤的 HTTP 扩展头，保�
 
 Cloud Code 生成封套使用 `userAgent: "antigravity"` 与 `requestType: "agent"`，独立搜索使用 `web_search`。原生正文在 `systemInstruction.parts` 前添加画像提示词。普通 Chat 转换只发送调用方系统指令及其配置的改写结果。网关移除 `labels` 中 Gateway 添加的 `client`、`goog-originating-logical-product-id`、`goog-originating-service-id`。系统指令也接受 `system_instruction`，两者同时提供时以 `systemInstruction` 为准，出站统一使用驼峰名称。其余字段保留原始 JSON 表达与顺序，不经 Chat 或 canonical 请求重建
 
-Claude 原生生成兼容缺失工具 ID 的历史：仅在相邻 `model`／`user` 轮次中，调用和结果的工具名各自唯一时补齐缺失的 `id`。一侧已有 ID 时沿用该 ID；两侧均缺失时生成确定性配对 ID，并避开正文已有 ID。已有字段、参数、结果和思考签名保持原样；同名并行调用、孤立结果、ID 冲突或格式错误不猜测配对，继续由上游校验。该兼容不作用于 Gemini、Chat 转换、独立搜索或输入计数
+Claude 原生生成在相邻 `model`／`user` 轮次中补齐缺失的工具 `id`，按工具名配对。同名调用和结果各只有一个时，一侧已有 ID 就沿用，两侧均缺失时生成确定性配对 ID。同名并行调用要求调用与结果数量一致、两侧全部缺失 ID，按各自的出现顺序配对，遵循 [GenAI 并行函数调用规则](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling#parallel_function_calling)
+
+生成的 ID 避开正文已有 ID，工具参数、结果、思考签名及已有字段保留原始表达。同名并行历史混有 ID、数量不匹配、孤立结果、ID 冲突或格式错误时保留原样，由上游校验。该兼容只适用于 Claude 原生生成
 
 原生响应的思考签名保持上游原值，不添加网关标记。Claude／Gemini 生成根据已知原生封套识别来源，只移除可识别的异家族签名及对应思考内容，保留普通文本、工具调用和结果。导入 Gemini 的工具历史中，各轮首个工具调用缺少签名时使用官方 `skip_thought_signature_validator` 占位
 
@@ -609,6 +611,8 @@ WS 握手的轮次元数据头只随首次请求转发，后续帧在正文中�
 `prompt_cache_key`、`reasoning`、`include` 等 Codex 参数继续保留。上述参数过滤只作用于顶层，
 不删除工具参数 schema、输入内容或 `client_metadata` 内的同名业务字段；其他未知字段继续透传。
 `prompt_cache_key` 不用于补造会话或线程请求头；客户端未提供缓存键、会话或线程身份时保持缺省
+
+顶层和 `input` 中每条 `configuration_update` 的 `reasoning.effort` 显式为 `"none"` 时，仅当所选账号的上游模型目录列出 `low` 且未列出 `none` 时，网关才将该值改为 `"low"`。其他情况保留原值
 
 发往 Codex/OAuth 的 Responses 请求另按下表处理；API Key 上游保留这些字段。规则只匹配表中列出的位置
 
@@ -1274,7 +1278,7 @@ call 与账号的绑定保存在网关进程内，未连接时一小时过期；
 | `GET` | `/api/key-usage/overview` | `period?`、`asOf?` 或 `startTime?`、`endTime?`，另含 `model?` | 用量汇总、趋势、当前额度和锚点所在日期的健康时间线 |
 | `GET` | `/api/key-usage/records` | 同上，另含 `kind?`、`currentPage?`、`pageSize?` | 当前 Key 的请求记录 |
 | `GET` | `/api/key-usage/config` | 无 | 当前 Key 的客户端配置凭据 |
-| `GET` | `/api/key-usage/version` | 无 | “关于”弹窗使用的当前版本号和提交号 |
+| `GET` | `/api/key-usage/version` | 无 | 当前版本号和提交号 |
 
 用量查询支持[页面时间合同](#页面时间合同)，默认 `period=7d`，一次最多 31 天。模型按字面量包含匹配，区分大小写，通配符按普通字符处理
 不接受 Key ID、账号、Provider 等范围参数或其他未知字段。页码默认 1，每页默认 20，允许 1–100 条；
@@ -1338,6 +1342,24 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
 | `GET` | `/api/admin/accounts/connection-test` | `accountId`、`modelId` | 通过 SSE 返回实时连接测试事件，不作为业务 Responses 用量记录 |
 | `POST` | `/api/admin/accounts/oauth/start` | `{ provider, name, accountId?, outboundProxyId? }` | 为支持登录的 Provider 创建 flow；`accountId` 表示重新授权 |
 | `POST` | `/api/admin/accounts/oauth/complete` | `{ provider, flowId, callbackUrl, settings? }` | 消费 OAuth callback；首次授权可附带账号设置，重新授权保留原设置 |
+
+### 每日排班
+
+账号列表的 `items[].scheduleDuty` 取自当前生效的排班。个人或所在分组有班次覆盖当前时间时为 `onDuty`，休班为 `offDuty`，触发日额度提前下班为 `quotaReached`。未加入排班、排班停用或运行快照不可用时省略该字段
+
+`POST /api/admin/accounts/schedules/query` 分页读取排班表（`scope: "roster"`）或可选账号、分组（`"account"`、`"group"`）。`page` 从 1 开始，`pageSize` 为 1–100，可传 `search`、`groupId` 筛选。返回当前页 `items`、匹配总数 `total`、配置版本和策略，首次查询还返回筛选用的分组目录
+
+后续查询携带首次返回的 `revision`，可同时传入未保存的 `targets` 和 `clear`。匹配总数、分页成员和汇总按应用草稿后的班表计算，`items[].shifts` 返回该目标已保存的班次，供编辑器与本地草稿合并。草稿中要设置的账号或分组已删除时返回 HTTP 409
+
+传入 `includeSummary: true` 时，接口按部署时区的当前分钟统计，并返回 `clock`（采样时刻的 Unix 毫秒数、当地分钟数及采样有效时长，单位为毫秒），遇到时区偏移变更时重新采样。也可用 `summaryMinute` 指定当地分钟。全天各时段的在班数按匹配目标覆盖的账号统计，个人与所属分组的时段取并集，同一账号只计一次
+
+`summary.available` 统计全池中未加入排班或当前在班的账号，仅反映班表覆盖，独立于排班启停、日额度、账号健康和并发限制。`editing` 提供当前页以外的固定覆盖，并按受当前页相同目标影响且固定时段相同的账号聚合人数，供编辑器在本地预览时段调整
+
+`POST /api/admin/accounts/schedules/update` 接受读取时的 `revision`、`targets` 和可选的 `policy`，在一个事务中保存并返回新版本。传入 `clear: true` 会先清空全部目标，再应用本次目标更改。版本过期返回 HTTP 409，重新读取后再提交
+
+- 每个目标包含 `kind`（`account` 或 `group`）、`id` 和 `action`。`{"set":[]}` 加入空班表，`{"set":[...]}` 替换该目标的班次，`"remove"` 移出班表
+- 班次包含 UUID `id` 和部署时区的分钟数 `start`、`end`（0–1439）。每天重复，含开始、不含结束，结束早于开始表示跨夜，两者相等表示全天。同一目标的时段不得重叠
+- 提交全局 `policy` 时须包含全部四项。初始值为 `{"enabled":true,"offShiftSession":"keep","earlyFinish":false,"limitPercent":80}`。`offShiftSession` 可选 `rebind` 或 `keep`，`limitPercent` 取值 1–100。排班资格与旧会话处理见[智能调度](architecture.md#智能调度)
 
 ### 查询与账号字段
 
@@ -1508,11 +1530,7 @@ Key 预算及其访问状态随互联默认公开，不要求开启 `shareQuota`
 
 最多 256 项，每个 ID 最多 256 字节；重复 ID 去重，不接受空白、控制字符、`__` 前缀或 `*` 通配符。
 允许保存当前上游目录尚未返回的 ID。限制按全局模型映射后的上游 ID 判断，不扩大账号本身的上游权限。
-管理端刷新目录只更新目录，不修改模型限制。全选与取消全选只作用于上游目录中符合当前搜索条件的模型。
-账号和分组白名单均可一键勾选 `gpt-image-2` 和 `gpt-image-1.5`。
-自定义模型取消勾选后在本次编辑期间保留，可再次勾选。保存时以最终选中项更新限制，关闭或取消编辑会丢弃草稿。
-白名单的清理按钮列出当前目录未返回的已选 ID，默认不选中任何项，
-由管理员确认后从当前表单移除，保存账号后生效。目录未就绪、刷新失败或返回空目录时不能清理，清理也不能将白名单置空。
+刷新模型目录不修改已保存的模型限制。
 图像、搜索、插件适配模型和映射目标可能不在目录中，目录缺失本身不代表模型失效。
 例如 Plus 设置 `allowlist` 并选中 luna 的实际 ID，Pro 设置 `denylist` 并选中同一 ID，即可严格分流；
 Pro 使用 `all` 时也能参与 luna 调度。套餐名称不自动生成或修改规则
@@ -2014,7 +2032,9 @@ OpenAI 授权码交换与令牌刷新请求的连接超时为 30 秒，单次上
   `quota_exhausted`。额度观测不会清除凭据过期、无效或封禁事实；这些事实统一投影为 `error`，并由
   `errorReason` 区分。OpenAI 额度查询返回 `401 token_revoked` 时，当前访问令牌立即按过期处理，
   已启用账号投影为 `error`，已有 refresh token 仍可续期。取得新访问令牌后按已有额度事实显示状态。
-  其他额度 401/403 保留原状态，refresh token 是否永久失效由 OAuth 续期结果判断
+  其他额度 401/403 保留原状态，refresh token 是否永久失效由 OAuth 续期结果判断。
+  模型请求收到 401 时，有 refresh token 且访问令牌未到期的 OAuth 账号同样先续期，
+  新令牌在成功请求前再次被拒才记为凭据过期
 - xAI 额度百分比取自 `creditUsagePercent`，缺失时为未知。
   预付余额保留上游账本符号，非零余额及剩余按量额度可独立证明可用；窗口已过期或缺少可用证据时，
   不凭旧快照恢复账号
@@ -2267,11 +2287,50 @@ HTTP 返回 `403` 和 `image_generation_disabled`，WebSocket 每个 `response.c
 | `POST` | `/api/admin/client-keys/disable` | `{ id }` | 禁用 |
 | `POST` | `/api/admin/client-keys/delete` | `{ id }` | 删除 |
 
+### 列表查询
+
+`GET /api/admin/client-keys` 接受以下可选参数：
+
+| 参数 | 默认值 | 约束 |
+| --- | --- | --- |
+| `limit` | `50` | 每页数量，整数 `1`–`65535` |
+| `search` | 不筛选 | 去除首尾空白后最多 256 字节，不能包含控制字符；空字符串等同于未提供 |
+| `sortBy` | `createdAt` | `name`、`enabled`、`createdAt` 或 `lastUsedAt` |
+| `sortDirection` | `desc` | `asc` 或 `desc` |
+| `cursor` | 从第一页开始 | 原样传入上次返回的 `nextCursor`；非空且最多 512 字节，不自行构造或解析 |
+
+响应 `data` 为 `{ items, nextCursor, total }`。`total` 为满足搜索条件的总数，`nextCursor: null` 表示已到末尾。
+翻页时保持搜索和排序条件，`limit` 可调整；切换搜索或排序时省略 `cursor`，重新读取第一页。
+游标绑定排序字段和方向；非法参数、未知查询字段、无效游标或排序不匹配均返回 `400` / `40001`
+
+搜索仅匹配名称和标签，不匹配密钥值或可见前缀；不区分大小写，使用字面量包含匹配，`%`、`_` 和 `\` 按普通字符处理。
+名称排序不区分大小写，`lastUsedAt` 为空的记录始终排在最后；排序值相同时按 Key ID 同方向排序
+
+### 统计与窗口对齐
+
 两个统计接口按部署时区和请求开始时间统计近 7 天（`7d`，默认）或 30 天（`30d`）。概览返回截止时间 `asOf`（Unix 毫秒），切换指标与读取明细时可用其固定统计区间。趋势按 `metric`（`costUsd`、`tokens`、`requests`）返回周期排名前五的模型，其余合为一条曲线（`model: null`）。模型优先取上游实际模型，缺失时回退到请求模型，两者都缺失时为空字符串
 
 模型和周期合计包含请求数、已知 Token、已知 USD 费用，以及费用是否含本地估算或存在缺失。无已知数值时对应金额或 Token 为 `null`，费用占比以该 Key 周期内的已知 USD 总额为分母
 
 手动对齐使用密钥可访问分组内账号的当前整账号 24 小时或七天窗口。确认时复核预览边界和密钥窗口版本，按完成时间重算本期消费。窗口到期后密钥恢复原生日历规则。已失效的预览或不足以重算的费用历史返回冲突
+
+### 创建与更新密钥
+
+创建字段为 `name`、可选 `label`、`groupIds`、`maxConcurrency`、`requestsPerMinute`、可选
+`dailyLimitUsd`、`weeklyLimitUsd`、`customKey`、`providerRequestProfileOverrides`、`peerSharing` 和 `validity`。更新请求携带 `id`，不接受 `customKey`。
+`groupIds` 必须显式提交：空数组派生 `routingScope: "all"`，非空数组派生
+`routingScope: "groups"`。列表项返回分组引用 `groups`，以及从当前有效账号池派生、仅供展示的 `providerKinds`
+
+创建成功返回 `201`，`data` 为 `{ id, prefix, plaintextKey }`；reveal 返回 `{ id, plaintextKey }`。
+这两个响应包含完整明文 Key，调用方须安全保存。单个 Key 的更新、启用、禁用和删除返回 `{ id }`，完整配置通过列表查询读取
+
+`peerSharing` 为 `{ enabled, sharePool, shareQuota, sharePlans }`，各项均为布尔值且默认 `false`。
+创建时省略保持关闭；更新时省略或 `null` 保留整个配置，提交对象时替换完整配置，对象内省略项为 `false`。
+列表项返回完整对象。`sharePlans` 需要 `sharePool`；开启 `enabled` 必须提交非空 `groupIds`，
+推理允许使用这些组内的 OAuth 和 API Key 账号，[CPR 互联导出](#cpr-互联只读协议) 仅公开本地直连账号的观测。
+账号池、原生额度窗口、套餐分布分别按对应开关公开；关闭共享不改变已保存的其他开关值
+
+### 批量更新
 
 批量更新只提交要修改的字段，各密钥保留其余配置。任一密钥或分组不存在、任一密钥的最终配置无效时，整批回滚
 
@@ -2279,19 +2338,6 @@ HTTP 返回 `403` 和 `image_generation_disabled`，WebSocket 每个 `response.c
 - `dailyLimitUsd`、`weeklyLimitUsd`、`maxConcurrency`、`requestsPerMinute` 可独立修改，零表示不限。修改限额保留已用金额及重置时间
 - `peerSharing` 可单独修改 `enabled`、`sharePool`、`shareQuota`、`sharePlans`。开启互联需要绑定分组，共享套餐构成需要开启账号池概览
 - `providerRequestProfileOverrides` 按 Provider 更新，显式传入某个 Provider 为 `null` 时恢复其全局配置。`installationSeed` 单独接受 UUID；仅修改身份配置时保留各密钥原有种子，仅修改种子时保留各自的身份配置
-
-创建字段为 `name`、可选 `label`、`groupIds`、`maxConcurrency`、`requestsPerMinute`、可选
-`dailyLimitUsd`、`weeklyLimitUsd`、`customKey`、`providerRequestProfileOverrides` 和 `peerSharing`。更新请求携带 `id`，不接受 `customKey`。
-`groupIds` 必须显式提交：空数组派生 `routingScope: "all"`，非空数组派生
-`routingScope: "groups"`。响应同时返回分组引用 `groups`，以及从当前有效账号池派生、仅供展示的
-`providerKinds`。创建和 reveal 响应会返回完整明文 Key，调用方
-必须立即安全保存
-
-`peerSharing` 为 `{ enabled, sharePool, shareQuota, sharePlans }`，各项均为布尔值且默认 `false`。
-创建时省略保持关闭；更新时省略或 `null` 保留整个配置，提交对象时替换完整配置，对象内省略项为 `false`。
-列表、创建及更新响应均返回完整对象。`sharePlans` 需要 `sharePool`；开启 `enabled` 必须提交非空 `groupIds`，
-推理允许使用这些组内的 OAuth 和 API Key 账号，[CPR 互联导出](#cpr-互联只读协议) 仅公开本地直连账号的观测。
-账号池、原生额度窗口、套餐分布分别按对应开关公开；关闭共享不改变已保存的其他开关值
 
 ### Key 客户端身份
 
@@ -2309,7 +2355,6 @@ OpenAI Key 的 `installationSeed` 接受带连字符的 UUID，保存时规范�
 
 ### 名称与密钥值
 
-密钥列表的 `search` 仅匹配名称和标签，不匹配密钥值或可见前缀；搜索不区分大小写，使用字面量包含匹配，`%`、`_` 和 `\` 按普通字符处理。
 创建和更新时去除名称首尾空白，并按忽略大小写、首尾空格的名称查重，重复返回 `409`。
 更新排除当前记录，并发写入同样执行查重；失败不会留下审计或配置版本变更。
 已有同名 Key 的凭据有效，编辑时须使用未被其他 Key 占用的名称
@@ -2320,7 +2365,7 @@ OpenAI Key 的 `installationSeed` 接受带连字符的 UUID，保存时规范�
 应用不另设 Key 长度上限；创建请求和 `Authorization` 头仍受 Web 服务器及反向代理的通用大小限制。
 更新接口不接受 `customKey`，防止修改策略时意外替换正在使用的凭据。
 列表仅展示最多前 10 个字符，且至少隐藏一半字符；单字符 Key 的可见前缀为空。
-完整值仍只通过创建和显式 reveal 返回，不进入普通 Debug 或审计
+完整密钥不进入普通 Debug 或审计
 
 自定义 Key 创建示例：
 
@@ -2336,7 +2381,6 @@ OpenAI Key 的 `installationSeed` 接受带连字符的 UUID，保存时规范�
 
 创建、更新可传 `validity`，其中 `startsAt`、`expiresAt` 为带时区的 RFC3339 时间点。起点包含在有效期内，到达终点即失效。起止时间须成对填写，终点须晚于起点。
 创建时默认立即生效且长期有效；更新时省略整个对象保留原有效期，传入对象会替换两个边界，两者同时为空可恢复长期有效。
-管理页面使用浏览器本地时间选择起止日期和时分秒。新建默认留空，选择日期时默认 00:00:00；7 天和 30 天从今天零点起按日历日计算。
 列表提供 `validity`、查询时的 `validityStatus`（`scheduled`、`active`、`expired`）和按部署时区格式化的 `startsAtDisplay`、`expiresAtDisplay`。手动重置额度保留密钥有效期
 
 自定义 Key 的分组权限、日／周限额和并发规则按本平台配置执行，不导入其他平台的历史用量
@@ -2430,6 +2474,7 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 | [提示词改写](#提示词改写) | `promptRewriteRules` |
 | [客户端身份](#provider-客户端身份) | `providerRequestProfiles` |
 | [请求位置](#请求位置) | `requestLocationEnabled`、`requestLocation` |
+| Antigravity 账号查询 | `antigravityBackgroundRefresh` |
 | [OpenAI 请求设置](#openai-请求设置) | `openaiRequestSettings` |
 | [隐私策略](#隐私策略) | `codexPrivacyPolicy` |
 | 模型映射 | `modelMappings` |
@@ -2444,6 +2489,8 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 | [账号错误保护](#账号错误保护) | `accountErrorProtection` |
 | [账号预热](#账号预热) | `accountWarmupEnabled`、`accountWarmupCron`、`accountWarmupModel` |
 | [主动额度重置卡](#主动额度重置卡) | `resetCreditOnLowWeeklyQuota`、`resetCreditLeadMinutes`、`resetCreditMaxWeeklyRemainingPercent` |
+
+`antigravityBackgroundRefresh` 默认为 `true`，按现有调度周期刷新 Antigravity OAuth 账号的额度和模型目录。设为 `false` 后，新账号在首次授权或导入时查询一次，后续由管理员手动刷新。两种模式都按上游额度组调度。同组模型共享 5 小时、周等额度窗口，任一窗口耗尽即暂停该组。所有组都耗尽时账号显示「配额耗尽」，首个组恢复时账号重新参与调度。上游未提供期限时等待 5 分钟
 
 ### 历史保留
 

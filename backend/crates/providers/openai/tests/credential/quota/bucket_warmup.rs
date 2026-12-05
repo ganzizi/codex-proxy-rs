@@ -39,6 +39,7 @@ async fn setup_window(
     );
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -112,7 +113,7 @@ async fn mount_warmup(server: &MockServer, expected: u64) {
 }
 
 #[tokio::test]
-async fn legacy_progress_waits_five_minutes_and_claim_survives_service_restart() {
+async fn second_precision_progress_waits_five_minutes_and_claim_survives_restart() {
     let (store, server, now, reset) = setup().await;
     let quota = service(&store, &server);
     mount_usage(&server, reset + 604800, 0, 1).await;
@@ -128,13 +129,13 @@ async fn legacy_progress_waits_five_minutes_and_claim_survives_service_restart()
     );
     assert!(server.received_requests().await.unwrap().is_empty());
     let account = store.account("acct_bucket_warmup").unwrap();
-    let mut legacy = store
+    let mut stored = store
         .load_quota_warmup_state(&account)
         .await
         .unwrap()
         .unwrap();
-    // 升级前的进度以整秒持久化，新读取器仍须沿用该边界与并发领取约束。
-    legacy.data.get_mut("buckets").unwrap()["codex:604800s"]["reset_at"] = json!(reset);
+    // 整秒时间戳沿用同一预热边界与并发领取约束
+    stored.data.get_mut("buckets").unwrap()["codex:604800s"]["reset_at"] = json!(reset);
     let observed_at = store
         .get_quotas(std::slice::from_ref(account.id()))
         .await
@@ -144,9 +145,9 @@ async fn legacy_progress_waits_five_minutes_and_claim_survives_service_restart()
         store
             .compare_and_swap_quota_warmup_state(QuotaWarmupStateUpdate {
                 account: &account,
-                expected_version: legacy.version,
+                expected_version: stored.version,
                 expected_quota_observed_at: Some(observed_at),
-                data: legacy.data,
+                data: stored.data,
             })
             .await
             .unwrap()
@@ -273,6 +274,7 @@ async fn pre_reset_usage_and_arbitrary_general_window_still_warm_up() {
     let observed_at = SystemTime::from(Utc.timestamp_opt(reset - 1, 0).unwrap());
     store
         .compare_and_swap_quota(QuotaObservation {
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -355,6 +357,7 @@ async fn rounded_request_in_the_natural_reset_second_skips_warmup() {
             quota: OpaqueProviderData::new(document.as_object().unwrap().clone()),
             observed_at,
             state: QuotaState::allowed(observed_at),
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -562,6 +565,7 @@ async fn early_reset_after_first_usage_snapshot_warms_once_after_restart() {
             quota: OpaqueProviderData::new(usage(reset, 0).as_object().unwrap().clone()),
             observed_at,
             state: QuotaState::allowed(observed_at),
+            merge_base: None,
             quota_pause: None,
             expected_connection: None,
             plan_type: None,
@@ -622,6 +626,7 @@ async fn early_reset_distinguishes_usage_within_the_same_second() {
                         quota: OpaqueProviderData::new(document.as_object().unwrap().clone()),
                         observed_at,
                         state: QuotaState::allowed(observed_at),
+                        merge_base: None,
                         quota_pause: None,
                         expected_connection: None,
                         plan_type: None,
