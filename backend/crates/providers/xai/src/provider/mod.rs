@@ -429,6 +429,9 @@ impl GrokBuildProvider {
             upstream_request.inherit_session(previous.session_id.as_deref());
         }
         apply_continuation(&mut upstream_request, &context, selected.account_id())?;
+        upstream_request
+            .sanitize_for_wire()
+            .map_err(map_request_error)?;
         let session_state = Some(encode_xai_session_state(XaiSessionState {
             account_id: selected.account_id().as_str().to_owned(),
             session_id: upstream_request.session_id().map(str::to_owned),

@@ -8,6 +8,7 @@ use sha2::{Digest as _, Sha256};
 use std::fmt;
 
 mod chat;
+mod codex_compat;
 mod identity;
 use identity::*;
 
@@ -87,6 +88,10 @@ impl GrokResponsesRequest {
             conversation_group_id: conversation_group_id(request, client),
         })
     }
+    pub(crate) fn sanitize_for_wire(&mut self) -> Result<(), GrokRequestEncodeError> {
+        codex_compat::sanitize(&mut self.body)
+    }
+
     pub(crate) fn to_json_bytes(&self) -> Result<Vec<u8>, GrokRequestEncodeError> {
         serde_json::to_vec(&self.body).map_err(|_| GrokRequestEncodeError::Serialization)
     }
@@ -111,6 +116,10 @@ pub enum GrokRequestEncodeError {
     UnsupportedPrewarm,
     #[error("Grok request serialization failed.")]
     Serialization,
+    #[error(
+        "Codex request contains unsupported xAI tool groups; set web_search=\"disabled\" and [agents] enabled=false."
+    )]
+    CodexConfigRequired,
     #[error(transparent)]
     Chat(#[from] gateway_protocol::chat_completions::ChatError),
 }

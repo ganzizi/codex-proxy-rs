@@ -380,6 +380,7 @@ pub(super) fn map_request_error(error: GrokRequestEncodeError) -> ProviderError 
         GrokRequestEncodeError::InvalidProtocolPayload => ProviderErrorKind::InvalidRequest,
         GrokRequestEncodeError::UnsupportedPrewarm => ProviderErrorKind::Unsupported,
         GrokRequestEncodeError::Serialization => ProviderErrorKind::Protocol,
+        GrokRequestEncodeError::CodexConfigRequired => ProviderErrorKind::InvalidRequest,
     };
     let provider_error = provider_error(kind, UpstreamSendState::NotSent);
     if !matches!(
@@ -390,6 +391,7 @@ pub(super) fn map_request_error(error: GrokRequestEncodeError) -> ProviderError 
     }
     let code = match error {
         GrokRequestEncodeError::UnsupportedPrewarm => "unsupported_prewarm",
+        GrokRequestEncodeError::CodexConfigRequired => "codex_config_required",
         _ => "invalid_request_normalization",
     };
     provider_error.with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
